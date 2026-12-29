@@ -38,7 +38,7 @@ public static class TextChunker
             {
                 var flushed = Flush(chunks, current);
                 var tail = Tail(flushed, overlap);
-                if (tail.Length > 0)
+                if (tail.Length > 0 && tail.Length + paragraph.Length + 2 <= maxChars)
                 {
                     current.Append(tail).Append("\n\n");
                 }

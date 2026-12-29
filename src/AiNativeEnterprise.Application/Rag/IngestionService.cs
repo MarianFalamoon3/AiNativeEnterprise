@@ -38,7 +38,7 @@ public sealed class IngestionService(IKnowledgeStore knowledge, IEmbeddingClient
                 EmbeddingJson = JsonSerializer.Serialize(embedding)
             };
             document.Chunks.Add(chunk);
-            points.Add(new VectorPoint(chunk.Id, document.Id, document.Title, chunk.Content, embedding));
+            points.Add(new VectorPoint(chunk.Id, document.Id, document.OwnerId, document.Title, chunk.Content, embedding));
         }
 
         await knowledge.AddAsync(document, cancellationToken);
@@ -75,7 +75,7 @@ public sealed class IngestionService(IKnowledgeStore knowledge, IEmbeddingClient
                 await knowledge.UpdateEmbeddingAsync(chunk.ChunkId, embedding, cancellationToken);
             }
 
-            points.Add(new VectorPoint(chunk.ChunkId, chunk.DocumentId, chunk.Title, chunk.Content, embedding));
+            points.Add(new VectorPoint(chunk.ChunkId, chunk.DocumentId, chunk.OwnerId, chunk.Title, chunk.Content, embedding));
         }
 
         await vectors.UpsertAsync(points, cancellationToken);

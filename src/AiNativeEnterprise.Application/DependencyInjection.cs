@@ -20,6 +20,7 @@ public static class DependencyInjection
         services.AddScoped<IngestionService>();
         services.AddScoped<EvaluationService>();
         services.AddScoped<AgentRuntime>();
+        services.AddScoped<IAgentRunner>(provider => provider.GetRequiredService<AgentRuntime>());
         services.AddScoped<IAgentTool, SearchKnowledgeTool>();
         services.AddScoped<IAgentTool, GetTicketTool>();
         services.AddScoped<IAgentTool, ListOpenTicketsTool>();

@@ -19,7 +19,7 @@ public sealed class McpService(IEnumerable<IAgentTool> tools)
             {
                 "initialize" => Initialize(),
                 "ping" => new JsonObject(),
-                "tools/list" => ListTools(),
+                "tools/list" => ListTools(user),
                 "tools/call" => await CallToolAsync(request["params"] as JsonObject, user, cancellationToken),
                 "notifications/initialized" => new JsonObject(),
                 _ => throw new McpException(-32601, $"Method '{method}' was not found.")
@@ -49,10 +49,10 @@ public sealed class McpService(IEnumerable<IAgentTool> tools)
         ["serverInfo"] = new JsonObject { ["name"] = "ainative-enterprise", ["version"] = "1.0.0" }
     };
 
-    private JsonObject ListTools()
+    private JsonObject ListTools(UserContext user)
     {
         var listed = new JsonArray();
-        foreach (var tool in _tools)
+        foreach (var tool in _tools.Where(tool => tool.AllowedRoles.Any(user.IsInRole)))
         {
             listed.Add(new JsonObject
             {

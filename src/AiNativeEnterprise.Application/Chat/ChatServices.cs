@@ -32,13 +32,41 @@ public sealed class ContextBuilder
         string userMessage,
         int maxCharacters)
     {
+        if (maxCharacters < 1)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maxCharacters));
+        }
+
         var system = PromptRenderer.Render(systemTemplate, variables);
-        var messages = new List<ChatMessage> { new("system", system) };
         var used = system.Length + userMessage.Length;
+        if (used > maxCharacters && variables.TryGetValue("context", out var context))
+        {
+            var adjustedVariables = variables.ToDictionary(pair => pair.Key, pair => pair.Value);
+            var remainingContext = context.Length;
+            while (used > maxCharacters && remainingContext > 0)
+            {
+                remainingContext -= Math.Min(remainingContext, used - maxCharacters);
+                adjustedVariables["context"] = context[..remainingContext];
+                system = PromptRenderer.Render(systemTemplate, adjustedVariables);
+                used = system.Length + userMessage.Length;
+            }
+        }
+
+        if (used > maxCharacters)
+        {
+            throw new ArgumentException("The system prompt and current message exceed the configured context budget.");
+        }
+
+        var messages = new List<ChatMessage> { new("system", system) };
         var kept = new List<ChatMessage>();
         for (var i = history.Count - 1; i >= 0; i--)
         {
             var turn = history[i];
+            if (turn.Role is not ("user" or "assistant"))
+            {
+                continue;
+            }
+
             if (used + turn.Content.Length > maxCharacters)
             {
                 break;
@@ -73,7 +101,6 @@ public sealed class ChatService(
     public async Task<ChatResponse> AskAsync(ChatRequest request, UserContext user, CancellationToken cancellationToken)
     {
         using var activity = AiTelemetry.Source.StartActivity("chat.ask");
-        activity?.SetTag("enduser.id", user.UserId);
         var input = guardrails.InspectInput(request.Message);
         if (!input.Allowed)
         {
@@ -85,7 +112,7 @@ public sealed class ChatService(
         var history = await LoadHistoryAsync(conversation.Id, cancellationToken);
         var prompt = await prompts.GetActiveAsync("rag.system", cancellationToken);
         var queryVector = await embeddings.EmbedAsync(redacted.Text, cancellationToken);
-        var matches = retrievalGuard.Filter(await vectors.SearchAsync(queryVector, Math.Clamp(options.RagTopK, 1, 10), cancellationToken));
+        var matches = retrievalGuard.Filter(await vectors.SearchAsync(queryVector, Math.Clamp(options.RagTopK, 1, 10), user, cancellationToken));
         var safeMatches = matches
             .Select(match => match with { Content = pii.Redact(match.Content).Text })
             .ToList();
@@ -123,7 +150,7 @@ public sealed class ChatService(
 
         var latency = Elapsed(started);
         var output = guardrails.InspectOutput(completion.Content);
-        var answer = output.Allowed ? output.Text : output.Text;
+        var answer = output.Text;
         var findings = redacted.Findings.Concat(output.Findings).Distinct().ToList();
         await conversations.AddMessageAsync(NewMessage(conversation.Id, "user", redacted.Text), cancellationToken);
         await conversations.AddMessageAsync(NewMessage(conversation.Id, "assistant", answer), cancellationToken);
@@ -131,7 +158,7 @@ public sealed class ChatService(
         await cache.SetAsync(conversation.Id, turns, cancellationToken);
         var cost = TokenCostEstimator.EstimateUsd(completion.Model, completion.PromptTokens, completion.CompletionTokens);
         await RecordUsageAsync(user, "chat", chat.ProviderName, completion.Model, completion.PromptTokens, completion.CompletionTokens, latency, output.Allowed, cancellationToken);
-        logger.LogInformation("Chat completed for {UserId} in {LatencyMs} ms using {Provider}", user.UserId, latency, chat.ProviderName);
+        logger.LogInformation("Chat completed in {LatencyMs} ms using {Provider}", latency, chat.ProviderName);
         return new ChatResponse(
             conversation.Id,
             answer,

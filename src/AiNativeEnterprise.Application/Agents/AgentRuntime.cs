@@ -5,7 +5,6 @@ using AiNativeEnterprise.Application.Chat;
 using AiNativeEnterprise.Application.Configuration;
 using AiNativeEnterprise.Application.Guardrails;
 using AiNativeEnterprise.Application.Observability;
-using AiNativeEnterprise.Application.Prompts;
 using AiNativeEnterprise.Domain;
 using Microsoft.Extensions.Logging;
 
@@ -48,7 +47,9 @@ public static class StructuredAnswerParser
         try
         {
             using var document = JsonDocument.Parse(json);
-            if (!document.RootElement.TryGetProperty("answer", out var answerProperty))
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty("answer", out var answerProperty) ||
+                answerProperty.ValueKind != JsonValueKind.String)
             {
                 return false;
             }
@@ -57,6 +58,7 @@ public static class StructuredAnswerParser
             if (document.RootElement.TryGetProperty("citations", out var citations) && citations.ValueKind == JsonValueKind.Array)
             {
                 answer.Citations = citations.EnumerateArray()
+                    .Where(item => item.ValueKind == JsonValueKind.String)
                     .Select(item => item.GetString() ?? "")
                     .Where(item => item.Length > 0)
                     .ToList();
@@ -90,6 +92,7 @@ public sealed class AgentRuntime(
     IEnumerable<IAgentTool> tools,
     IConversationStore conversations,
     IPromptStore prompts,
+    ContextBuilder contextBuilder,
     GuardrailPipeline guardrails,
     PiiRedactor pii,
     IUsageStore usage,
@@ -108,18 +111,34 @@ public sealed class AgentRuntime(
         }
 
         var redacted = pii.Redact(input.Text);
+        Conversation conversation;
+        if (request.ConversationId is Guid existing)
+        {
+            conversation = await conversations.GetAsync(existing, cancellationToken)
+                ?? throw new KeyNotFoundException("Conversation was not found.");
+            if (!string.Equals(conversation.UserId, user.UserId, StringComparison.Ordinal) && !user.IsInRole(AppRoles.Admin))
+            {
+                throw new AccessDeniedException("You can only continue your own conversations.");
+            }
+        }
+        else
+        {
+            var title = redacted.Text.Length <= 80 ? redacted.Text : redacted.Text[..80];
+            conversation = await conversations.CreateAsync(user.UserId, title, cancellationToken);
+        }
+
+        var history = (await conversations.GetRecentMessagesAsync(conversation.Id, 8, cancellationToken))
+            .Where(message => message.Role is "user" or "assistant")
+            .Select(message => new CachedTurn(message.Role, message.Content))
+            .ToList();
         var prompt = await prompts.GetActiveAsync("agent.system", cancellationToken);
-        var system = PromptRenderer.Render(prompt.Body, new Dictionary<string, string>
+        var messages = contextBuilder.Build(prompt.Body, new Dictionary<string, string>
         {
             ["role"] = string.Join(',', user.Roles),
             ["utc"] = DateTimeOffset.UtcNow.ToString("O")
-        });
-        var messages = new List<ChatMessage>
-        {
-            new("system", system),
-            new("user", redacted.Text)
-        };
-        var definitions = _tools.Select(tool => new ToolDefinition(tool.Name, tool.Description, tool.JsonSchema)).ToList();
+        }, history, redacted.Text, options.ContextCharacterBudget).ToList();
+        var definitions = _tools.Where(tool => tool.AllowedRoles.Any(user.IsInRole))
+            .Select(tool => new ToolDefinition(tool.Name, tool.Description, tool.JsonSchema)).ToList();
         var traces = new List<ToolTrace>();
         var promptTokens = 0;
         var completionTokens = 0;
@@ -129,9 +148,9 @@ public sealed class AgentRuntime(
 
         for (var iteration = 0; iteration < Math.Max(1, options.MaxAgentIterations); iteration++)
         {
-            var completion = await CompleteAsync(user, messages, definitions, cancellationToken);
-            promptTokens += completion.PromptTokens;
-            completionTokens += completion.CompletionTokens;
+            var completion = await CompleteAsync(user, messages, definitions.Count == 0 ? null : definitions, cancellationToken);
+            promptTokens += completion.Completion.PromptTokens;
+            completionTokens += completion.Completion.CompletionTokens;
             latency += completion.LatencyMs;
             model = completion.Completion.Model;
             if (completion.Completion.ToolCalls.Count == 0)
@@ -159,8 +178,8 @@ public sealed class AgentRuntime(
         {
             messages.Add(new ChatMessage("system", "Stop calling tools. Respond now with the JSON answer."));
             var completion = await CompleteAsync(user, messages, null, cancellationToken);
-            promptTokens += completion.PromptTokens;
-            completionTokens += completion.CompletionTokens;
+            promptTokens += completion.Completion.PromptTokens;
+            completionTokens += completion.Completion.CompletionTokens;
             latency += completion.LatencyMs;
             model = completion.Completion.Model;
             final = completion.Completion;
@@ -186,25 +205,10 @@ public sealed class AgentRuntime(
             findings.AddRange(output.Findings);
         }
 
-        Conversation conversation;
-        if (request.ConversationId is Guid existing)
-        {
-            conversation = await conversations.GetAsync(existing, cancellationToken) ?? throw new KeyNotFoundException("Conversation was not found.");
-            if (!string.Equals(conversation.UserId, user.UserId, StringComparison.Ordinal) && !user.IsInRole(AppRoles.Admin))
-            {
-                throw new AccessDeniedException("You can only continue your own conversations.");
-            }
-        }
-        else
-        {
-            var title = redacted.Text.Length <= 80 ? redacted.Text : redacted.Text[..80];
-            conversation = await conversations.CreateAsync(user.UserId, title, cancellationToken);
-        }
-
         await conversations.AddMessageAsync(Message(conversation.Id, "user", redacted.Text), cancellationToken);
         await conversations.AddMessageAsync(Message(conversation.Id, "assistant", answerText), cancellationToken);
         var cost = TokenCostEstimator.EstimateUsd(model, promptTokens, completionTokens);
-        logger.LogInformation("Agent completed {ToolCount} tool calls for {UserId}", traces.Count, user.UserId);
+        logger.LogInformation("Agent completed {ToolCount} tool calls", traces.Count);
         return new AgentResponse(
             conversation.Id,
             answerText,
@@ -221,36 +225,46 @@ public sealed class AgentRuntime(
         CancellationToken cancellationToken)
     {
         var started = Stopwatch.GetTimestamp();
+        ChatCompletion completion;
         try
         {
-            var completion = await chat.CompleteAsync(
+            completion = await chat.CompleteAsync(
                 new ChatCompletionRequest(options.Model, messages, tools, options.Temperature, tools is null),
                 cancellationToken);
-            var latency = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-            await usage.AddAsync(new AiUsageRecord
-            {
-                Id = Guid.NewGuid(),
-                UserId = user.UserId,
-                Operation = "agent",
-                Provider = chat.ProviderName,
-                Model = completion.Model,
-                PromptTokens = completion.PromptTokens,
-                CompletionTokens = completion.CompletionTokens,
-                EstimatedCostUsd = TokenCostEstimator.EstimateUsd(completion.Model, completion.PromptTokens, completion.CompletionTokens),
-                LatencyMs = latency,
-                Success = true,
-                TraceId = Activity.Current?.Id,
-                CreatedAt = DateTimeOffset.UtcNow
-            }, cancellationToken);
-            AiTelemetry.Record("agent", completion.Model, completion.PromptTokens, completion.CompletionTokens, TokenCostEstimator.EstimateUsd(completion.Model, completion.PromptTokens, completion.CompletionTokens), latency, true);
-            return (completion, latency);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
-            var latency = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
-            AiTelemetry.Record("agent", options.Model, 0, 0, 0, latency, false);
+            var failedLatency = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+            logger.LogWarning(exception, "Agent model request failed");
+            await usage.AddAsync(new AiUsageRecord
+            {
+                Id = Guid.NewGuid(), UserId = user.UserId, Operation = "agent", Provider = chat.ProviderName,
+                Model = options.Model, LatencyMs = failedLatency, Success = false,
+                TraceId = Activity.Current?.Id, CreatedAt = DateTimeOffset.UtcNow
+            }, cancellationToken);
+            AiTelemetry.Record("agent", options.Model, 0, 0, 0, failedLatency, false);
             throw;
         }
+
+        var latency = (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds;
+        var cost = TokenCostEstimator.EstimateUsd(completion.Model, completion.PromptTokens, completion.CompletionTokens);
+        await usage.AddAsync(new AiUsageRecord
+        {
+            Id = Guid.NewGuid(),
+            UserId = user.UserId,
+            Operation = "agent",
+            Provider = chat.ProviderName,
+            Model = completion.Model,
+            PromptTokens = completion.PromptTokens,
+            CompletionTokens = completion.CompletionTokens,
+            EstimatedCostUsd = cost,
+            LatencyMs = latency,
+            Success = true,
+            TraceId = Activity.Current?.Id,
+            CreatedAt = DateTimeOffset.UtcNow
+        }, cancellationToken);
+        AiTelemetry.Record("agent", completion.Model, completion.PromptTokens, completion.CompletionTokens, cost, latency, true);
+        return (completion, latency);
     }
 
     private static ConversationMessage Message(Guid conversationId, string role, string content) => new()

@@ -1,10 +1,17 @@
 using System.Text.Json;
 using AiNativeEnterprise.Application.Abstractions;
+using AiNativeEnterprise.Application.Guardrails;
+using AiNativeEnterprise.Application.Rag;
 using AiNativeEnterprise.Domain;
 
 namespace AiNativeEnterprise.Application.Agents;
 
-public sealed class SearchKnowledgeTool(IEmbeddingClient embeddings, IVectorIndex vectors) : IAgentTool
+public sealed class SearchKnowledgeTool(
+    IEmbeddingClient embeddings,
+    IVectorIndex vectors,
+    RetrievalGuard retrievalGuard,
+    PiiRedactor pii,
+    GuardrailPipeline guardrails) : IAgentTool
 {
     public string Name => "search_knowledge";
     public string Description => "Search enterprise runbooks and policies by meaning.";
@@ -15,7 +22,7 @@ public sealed class SearchKnowledgeTool(IEmbeddingClient embeddings, IVectorInde
 
     public async Task<string> ExecuteAsync(string argumentsJson, UserContext user, CancellationToken cancellationToken)
     {
-        var query = ReadString(argumentsJson, "query");
+        var query = pii.Redact(ReadString(argumentsJson, "query")).Text;
         if (string.IsNullOrWhiteSpace(query))
         {
             return "{\"error\":\"query is required\"}";
@@ -23,15 +30,15 @@ public sealed class SearchKnowledgeTool(IEmbeddingClient embeddings, IVectorInde
 
         var topK = Math.Clamp(ReadInt(argumentsJson, "topK") ?? 3, 1, 8);
         var vector = await embeddings.EmbedAsync(query, cancellationToken);
-        var matches = await vectors.SearchAsync(vector, topK, cancellationToken);
+        var matches = retrievalGuard.Filter(await vectors.SearchAsync(vector, topK, user, cancellationToken));
         var payload = matches.Select(match => new
         {
             title = match.Title,
             documentId = match.DocumentId,
             score = Math.Round(match.Score, 4),
-            excerpt = match.Content.Length <= 500 ? match.Content : match.Content[..500]
+            excerpt = pii.Redact(match.Content.Length <= 500 ? match.Content : match.Content[..500]).Text
         });
-        return JsonSerializer.Serialize(new { results = payload });
+        return ToolOutputSanitizer.Sanitize(JsonSerializer.Serialize(new { results = payload }), pii, guardrails);
     }
 
     internal static string? ReadString(string json, string name)
@@ -39,7 +46,8 @@ public sealed class SearchKnowledgeTool(IEmbeddingClient embeddings, IVectorInde
         try
         {
             using var document = JsonDocument.Parse(string.IsNullOrWhiteSpace(json) ? "{}" : json);
-            return document.RootElement.TryGetProperty(name, out var value) ? value.ToString() : null;
+            return document.RootElement.ValueKind == JsonValueKind.Object &&
+                   document.RootElement.TryGetProperty(name, out var value) ? value.ToString() : null;
         }
         catch (JsonException)
         {
@@ -54,7 +62,7 @@ public sealed class SearchKnowledgeTool(IEmbeddingClient embeddings, IVectorInde
     }
 }
 
-public sealed class GetTicketTool(ITicketStore tickets) : IAgentTool
+public sealed class GetTicketTool(ITicketStore tickets, PiiRedactor pii, GuardrailPipeline guardrails) : IAgentTool
 {
     public string Name => "get_ticket";
     public string Description => "Read one support ticket by its number, for example INC-1001.";
@@ -74,11 +82,11 @@ public sealed class GetTicketTool(ITicketStore tickets) : IAgentTool
         var ticket = await tickets.GetByNumberAsync(number, cancellationToken);
         return ticket is null
             ? "{\"error\":\"not_found\"}"
-            : JsonSerializer.Serialize(new { ticket.Number, ticket.Status, ticket.CustomerName, ticket.Summary });
+            : ToolOutputSanitizer.Sanitize(JsonSerializer.Serialize(new { ticket.Number, ticket.Status, ticket.CustomerName, ticket.Summary }), pii, guardrails);
     }
 }
 
-public sealed class ListOpenTicketsTool(ITicketStore tickets) : IAgentTool
+public sealed class ListOpenTicketsTool(ITicketStore tickets, PiiRedactor pii, GuardrailPipeline guardrails) : IAgentTool
 {
     public string Name => "list_open_tickets";
     public string Description => "List open support tickets.";
@@ -91,9 +99,19 @@ public sealed class ListOpenTicketsTool(ITicketStore tickets) : IAgentTool
     {
         var limit = Math.Clamp(SearchKnowledgeTool.ReadInt(argumentsJson, "limit") ?? 10, 1, 25);
         var open = await tickets.ListOpenAsync(limit, cancellationToken);
-        return JsonSerializer.Serialize(new
+        var result = JsonSerializer.Serialize(new
         {
             tickets = open.Select(ticket => new { ticket.Number, ticket.Status, ticket.CustomerName, ticket.Summary })
         });
+        return ToolOutputSanitizer.Sanitize(result, pii, guardrails);
+    }
+}
+
+internal static class ToolOutputSanitizer
+{
+    public static string Sanitize(string content, PiiRedactor pii, GuardrailPipeline guardrails)
+    {
+        var redacted = pii.Redact(content).Text;
+        return guardrails.InspectOutput(redacted).Text;
     }
 }

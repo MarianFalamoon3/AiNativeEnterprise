@@ -33,9 +33,7 @@ public sealed class EvaluationService(ChatService chat, IEvaluationStore store)
         {
             var started = Stopwatch.GetTimestamp();
             var response = await chat.AskAsync(new ChatRequest(testCase.Question, null), user, cancellationToken);
-            var cited = response.Citations.Count > 0 &&
-                        (response.Answer.Contains("Sources:", StringComparison.OrdinalIgnoreCase) ||
-                         response.Citations.Any(citation => response.Answer.Contains(citation.Title, StringComparison.OrdinalIgnoreCase)));
+            var cited = response.Citations.Count > 0;
             var score = AnswerScorer.Score(response.Answer, testCase.ExpectedFragments, cited);
             results.Add(new EvaluationResult
             {

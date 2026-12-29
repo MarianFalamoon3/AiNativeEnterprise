@@ -46,16 +46,16 @@ public interface IEmbeddingClient
     Task<float[]> EmbedAsync(string text, CancellationToken cancellationToken);
 }
 
-public sealed record VectorPoint(Guid ChunkId, Guid DocumentId, string Title, string Content, float[] Vector);
+public sealed record VectorPoint(Guid ChunkId, Guid DocumentId, string OwnerId, string Title, string Content, float[] Vector);
 
-public sealed record VectorMatch(Guid ChunkId, Guid DocumentId, string Title, string Content, double Score);
+public sealed record VectorMatch(Guid ChunkId, Guid DocumentId, string OwnerId, string Title, string Content, double Score);
 
 public interface IVectorIndex
 {
     Task EnsureReadyAsync(CancellationToken cancellationToken);
     Task UpsertAsync(IReadOnlyList<VectorPoint> points, CancellationToken cancellationToken);
     Task DeleteDocumentAsync(Guid documentId, CancellationToken cancellationToken);
-    Task<IReadOnlyList<VectorMatch>> SearchAsync(float[] query, int topK, CancellationToken cancellationToken);
+    Task<IReadOnlyList<VectorMatch>> SearchAsync(float[] query, int topK, UserContext user, CancellationToken cancellationToken);
 }
 
 public sealed record CachedTurn(string Role, string Content);
@@ -77,7 +77,7 @@ public interface IConversationStore
 
 public sealed record DocumentSummary(Guid Id, string Title, string Source, string OwnerId, int ChunkCount, DateTimeOffset CreatedAt);
 
-public sealed record StoredChunk(Guid ChunkId, Guid DocumentId, string Title, string Content, float[]? Embedding);
+public sealed record StoredChunk(Guid ChunkId, Guid DocumentId, string OwnerId, string Title, string Content, float[]? Embedding);
 
 public interface IKnowledgeStore
 {
