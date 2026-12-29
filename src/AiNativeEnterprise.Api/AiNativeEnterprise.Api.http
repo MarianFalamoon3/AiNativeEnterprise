@@ -1,0 +1,6 @@
+@AiNativeEnterprise.Api_HostAddress = http://localhost:5118
+
+GET {{AiNativeEnterprise.Api_HostAddress}}/weatherforecast/
+Accept: application/json
+
+###

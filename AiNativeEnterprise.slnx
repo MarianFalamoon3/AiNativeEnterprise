@@ -1,0 +1,11 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/AiNativeEnterprise.Api/AiNativeEnterprise.Api.csproj" />
+    <Project Path="src/AiNativeEnterprise.Application/AiNativeEnterprise.Application.csproj" />
+    <Project Path="src/AiNativeEnterprise.Domain/AiNativeEnterprise.Domain.csproj" />
+    <Project Path="src/AiNativeEnterprise.Infrastructure/AiNativeEnterprise.Infrastructure.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/AiNativeEnterprise.UnitTests/AiNativeEnterprise.UnitTests.csproj" />
+  </Folder>
+</Solution>
