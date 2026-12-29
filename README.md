@@ -23,3 +23,5 @@ For production, configure a strong `Authentication:SigningKey` (at least 32 byte
 - `/api/admin`: administrator-only usage summaries, prompt versioning, evaluations, index rebuild, and dependency checks.
 
 Run automated tests with `dotnet test AiNativeEnterprise.slnx`.
+
+#test
