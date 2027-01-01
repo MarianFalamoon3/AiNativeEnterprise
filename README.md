@@ -24,4 +24,29 @@ For production, configure a strong `Authentication:SigningKey` (at least 32 byte
 
 Run automated tests with `dotnet test AiNativeEnterprise.slnx`.
 
-#test again
+## Angular web app
+
+The Angular 21 single-page application lives in `web/`. It provides a local workspace for chatting with the API and managing the knowledge documents used by chat.
+
+### Features and access
+
+- Sign in with a user ID and a Development-only token, choosing `Admin`, `Analyst`, or `User`.
+- Start conversations, view recent conversations, reopen message history, and ask questions in chat. Responses can include citations and model usage details.
+- Admins and Analysts can browse and add knowledge documents. Admins can also delete documents. The API enforces these permissions; hiding a UI action is not the security boundary.
+- Tokens are held in memory and are cleared on sign-out or page reload.
+
+### Run locally
+
+Start the API in the `Development` environment on `https://localhost:7256`, then run:
+
+```sh
+cd web
+npm install
+npm start
+```
+
+Open the URL printed by Angular CLI (normally `http://localhost:4200`). The Angular development server proxies `/api` and `/health` to `https://localhost:7256`, avoiding browser CORS configuration. Its proxy accepts the API's local development certificate; this is for local development only.
+
+The UI obtains a bearer token from `POST /api/dev/token` and sends it with protected chat and knowledge requests. The development token endpoint is disabled outside Development. For production, use a trusted identity provider and deploy the UI behind a same-origin API reverse proxy.
+
+Build the web app with `npm run build` from `web/`.
